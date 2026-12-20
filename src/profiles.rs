@@ -34,12 +34,12 @@ fn load_dir(dir: &Path, out: &mut Presets) -> Result<(), String> {
     Ok(())
 }
 
-/// The nearest `compatible_printers` list, walking up through parents.
-fn compatible_printers<'a>(all: &'a Presets, name: &str) -> Option<&'a Vec<Value>> {
+/// The nearest value of `key`, walking up through parents.
+fn nearest<'a>(all: &'a Presets, name: &str, key: &str) -> Option<&'a Value> {
     let mut preset = all.get(name)?;
     for _ in 0..20 {
-        if let Some(list) = preset.json["compatible_printers"].as_array() {
-            return Some(list);
+        if let Some(v) = preset.json.get(key) {
+            return Some(v);
         }
         preset = all.get(preset.json["inherits"].as_str()?)?;
     }
@@ -56,17 +56,24 @@ impl Profiles {
     }
 }
 
+/// The infill pattern a quality preset uses.
+pub fn infill_pattern<'a>(all: &'a Presets, process: &str) -> &'a str {
+    nearest(all, process, "sparse_infill_pattern").and_then(Value::as_str).unwrap_or("")
+}
+
 /// Selectable presets that declare themselves compatible with `printer`, sorted.
 pub fn compatible(all: &Presets, printer: &str) -> Vec<String> {
     let mut names: Vec<String> = all
         .iter()
         .filter(|(name, p)| {
             p.json["instantiation"] == "true"
-                && compatible_printers(all, name).is_some_and(|l| l.iter().any(|v| v == printer))
+                && nearest(all, name, "compatible_printers")
+                    .and_then(Value::as_array)
+                    .is_some_and(|l| l.iter().any(|v| v == printer))
         })
         .map(|(name, _)| name.clone())
         .collect();
-    names.sort();
+    names.sort_by_key(|n| n.to_lowercase());
     names
 }
 
