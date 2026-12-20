@@ -11,8 +11,8 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use engine::{Engine, Settings, PRINTER};
-use profiles::Profiles;
+use engine::{Engine, Settings, PLATES, PRINTER};
+use profiles::compatible;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
@@ -34,7 +34,8 @@ enum Job {
 }
 
 struct App {
-    engine: Engine,
+    /// The reason is kept so the page can show it.
+    engine: Result<Engine, String>,
     data: PathBuf,
     jobs: Mutex<HashMap<String, Job>>,
     one_at_a_time: Semaphore,
@@ -58,11 +59,12 @@ async fn local_only(headers: HeaderMap, req: Request, next: Next) -> Response {
 }
 
 async fn options(State(app): State<Shared>) -> Response {
-    match app.engine.profiles() {
-        Ok(p) => Json(json!({
+    match &app.engine {
+        Ok(e) => Json(json!({
             "printer": PRINTER,
-            "process": Profiles::compatible(&p.process, PRINTER),
-            "filament": Profiles::compatible(&p.filament, PRINTER),
+            "plate": PLATES,
+            "process": compatible(&e.profiles.process, PRINTER),
+            "filament": compatible(&e.profiles.filament, PRINTER),
         }))
         .into_response(),
         Err(e) => fail(StatusCode::SERVICE_UNAVAILABLE, e),
@@ -77,6 +79,9 @@ struct NewJob {
 }
 
 async fn create(State(app): State<Shared>, Query(q): Query<NewJob>, body: Bytes) -> Response {
+    if let Err(e) = &app.engine {
+        return fail(StatusCode::SERVICE_UNAVAILABLE, e);
+    }
     let ext = match q.ext.to_lowercase().as_str() {
         "stl" if body.len() > 84 || body.starts_with(b"solid") => "stl",
         "3mf" if body.starts_with(b"PK") => "3mf",
@@ -90,6 +95,7 @@ async fn create(State(app): State<Shared>, Query(q): Query<NewJob>, body: Bytes)
     let settings = Settings {
         process: field("process"),
         filament: field("filament"),
+        plate: field("plate"),
         infill,
         supports: field("supports") == "true",
     };
@@ -109,9 +115,11 @@ async fn create(State(app): State<Shared>, Query(q): Query<NewJob>, body: Bytes)
     let (app2, id2) = (app.clone(), id.clone());
     tokio::spawn(async move {
         let _permit = app2.one_at_a_time.acquire().await;
-        let result = match app2.engine.slice(&dir, &model, &settings).await {
-            Ok(text) => {
-                let (summary, layers) = gcode::parse(&text);
+        let Ok(engine) = &app2.engine else { return };
+        let result = match engine.slice(&dir, &model, &settings).await {
+            Ok(sliced) => {
+                let (mut summary, layers) = gcode::parse(&sliced.gcode);
+                summary.warnings = sliced.warnings;
                 serde_json::to_vec(&layers)
                     .map_err(|e| e.to_string())
                     .and_then(|v| std::fs::write(dir.join("layers.json"), v).map_err(|e| e.to_string()))
@@ -158,7 +166,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let path = |key: &str, default: &str| std::env::var_os(key).map_or(root.join(default), PathBuf::from);
     let app = Arc::new(App {
-        engine: Engine { dir: path("ENGINE_DIR", "engine/squashfs-root") },
+        engine: Engine::open(&path("ENGINE_DIR", "engine")),
         data: path("DATA_DIR", "data"),
         jobs: Default::default(),
         one_at_a_time: Semaphore::new(1),

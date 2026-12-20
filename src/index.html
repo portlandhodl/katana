@@ -2,7 +2,7 @@
 <title>Katana</title>
 <style>
 :root{color-scheme:light dark}
-body{font:16px system-ui;max-width:1000px;margin:2rem auto;padding:0 1rem;display:grid;gap:2rem;grid-template-columns:repeat(auto-fit,minmax(300px,1fr))}
+body{font:16px system-ui;max-width:1000px;margin:2rem auto;padding:0 1rem;display:grid;gap:2rem;grid-template-columns:300px minmax(0,1fr)}@media(max-width:700px){body{grid-template-columns:minmax(0,1fr)}}
 h1{grid-column:1/-1;margin:0;font-size:1.5rem}form{display:grid;gap:1rem;align-content:start}
 label{display:grid;gap:.3rem}label.row{display:flex;gap:.5rem}
 select,button,input[type=file]{font:inherit;padding:.5rem;max-width:100%;box-sizing:border-box}
@@ -12,6 +12,7 @@ canvas{width:100%;aspect-ratio:1;border:1px solid #8888}#layer{width:100%}#msg{w
 <form id="f">
 <label>Model (STL or 3MF)<input type="file" id="file" accept=".stl,.3mf" required></label>
 <label>Filament<select id="filament" required></select></label>
+<label>Build plate (must match the one in the printer)<select id="plate" required></select></label>
 <label>Quality<select id="process" required></select></label>
 <label><span>Infill: <output id="io">15</output>%</span><input type="range" id="infill" min="0" max="100" step="5" value="15"></label>
 <label class="row"><input type="checkbox" id="supports">Supports</label>
@@ -35,7 +36,7 @@ function draw(){
 }
 (async()=>{try{
   const o=await api('/api/options');
-  for(const k of ['process','filament'])for(const n of o[k])$(k).add(new Option(n.replace(/ @.*$/,''),n));
+  for(const k of ['plate','process','filament'])for(const n of o[k])$(k).add(new Option(n.replace(/ @.*$/,''),n));
   const pick=(id,t)=>{const x=[...$(id).options].find(x=>x.value.startsWith(t));if(x)x.selected=true};
   pick('process','0.20mm Standard');pick('filament','Bambu PLA Basic');
   $('go').disabled=false;msg('Ready');
@@ -43,11 +44,11 @@ function draw(){
 $('f').onsubmit=async ev=>{ev.preventDefault();
   const file=$('file').files[0];$('go').disabled=true;$('dl').hidden=true;msg('Slicing…');
   try{
-    const q=new URLSearchParams({ext:file.name.split('.').pop(),process:$('process').value,filament:$('filament').value,infill:$('infill').value,supports:$('supports').checked});
+    const q=new URLSearchParams({ext:file.name.split('.').pop(),plate:$('plate').value,process:$('process').value,filament:$('filament').value,infill:$('infill').value,supports:$('supports').checked});
     const {id}=await api('/api/jobs?'+q,{method:'POST',body:file});let j;
     while((j=await api('/api/jobs/'+id)).state==='slicing')await new Promise(r=>setTimeout(r,700));
     if(j.state==='failed')throw Error(j.error);
-    msg(`Time: ${j.summary.time??'unknown'}\nFilament: ${j.summary.weight_g??'unknown'} g\nLayers: ${j.summary.layers}`);
+    msg(`Time: ${j.summary.time??'unknown'}\nFilament: ${j.summary.weight_g??'unknown'} g\nLayers: ${j.summary.layers}${j.summary.warnings.map(w=>'\n⚠ '+w).join('')}`);
     $('dl').href=`/api/jobs/${id}/download`;$('dl').download=file.name.replace(/\.[^.]+$/,'')+'.gcode.3mf';$('dl').hidden=false;
     layers=await api(`/api/jobs/${id}/layers`);$('layer').max=layers.length-1;$('layer').value=0;$('layer').disabled=false;draw();
   }catch(e){msg(e.message)}$('go').disabled=false};

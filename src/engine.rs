@@ -1,10 +1,6 @@
-//! The only module that knows how the external slicing engine is invoked.
-//!
-//! UNVERIFIED: the arguments in `command` and the preset keys in `slice` have not
-//! yet been checked against a real OrcaSlicer. Check them against `--help` first.
-use crate::profiles::{flatten, Profiles};
-use serde::Deserialize;
-use serde_json::{json, Value};
+//! The only module that knows how OrcaSlicer is invoked (checked against 2.5.4).
+use crate::profiles::{compatible, Profiles};
+use serde_json::Value;
 use std::{
     io::Read,
     path::{Path, PathBuf},
@@ -14,90 +10,96 @@ use std::{
 use tokio::process::Command;
 
 pub const PRINTER: &str = "Bambu Lab X1 Carbon 0.4 nozzle";
+/// OrcaSlicer's names. The plate sets bed temperature and the first-layer Z offset.
+pub const PLATES: [&str; 5] =
+    ["Textured PEI Plate", "High Temp Plate", "Cool Plate", "Engineering Plate", "Supertack Plate"];
 const TIMEOUT: Duration = Duration::from_secs(600);
 
-#[derive(Deserialize, Debug, Clone)]
 pub struct Settings {
     pub process: String,
     pub filament: String,
+    pub plate: String,
     pub infill: u8,
     pub supports: bool,
 }
 
+pub struct Sliced {
+    pub gcode: String,
+    pub warnings: Vec<String>,
+}
+
 pub struct Engine {
-    pub dir: PathBuf,
+    exe: PathBuf,
+    pub profiles: Profiles,
 }
 
 impl Engine {
-    fn exe(&self) -> PathBuf {
-        self.dir.join("AppRun")
-    }
-
-    pub fn profiles(&self) -> Result<Profiles, String> {
-        if !self.exe().exists() {
-            return Err(format!("Slicing engine not installed (expected {})", self.exe().display()));
+    pub fn open(dir: &Path) -> Result<Self, String> {
+        let exe = dir.join("squashfs-root/AppRun");
+        if !exe.exists() {
+            return Err("Slicing engine not installed. Run scripts/get-engine.sh, then restart Katana.".into());
         }
-        Profiles::load(&self.dir.join("resources/profiles/BBL"))
+        let profiles = Profiles::load(&dir.join("profiles-src/resources/profiles/BBL"))?;
+        if !profiles.machine.contains_key(PRINTER) {
+            return Err(format!("No preset found for {PRINTER}"));
+        }
+        Ok(Self { exe, profiles })
     }
 
-    fn command(&self, dir: &Path, model: &Path) -> Command {
-        // Host rule: heavy work gets at most 6 threads.
-        let mut c = Command::new("taskset");
-        c.args(["-c", "0-5"]).arg(self.exe());
-        c.arg("--load-settings")
-            .arg(format!("{};{}", dir.join("machine.json").display(), dir.join("process.json").display()));
-        c.arg("--load-filaments").arg(dir.join("filament.json"));
-        c.args(["--arrange", "1", "--slice", "0", "--export-3mf", "out.gcode.3mf", "--outputdir"]).arg(dir);
-        c.arg(model).current_dir(dir).env_remove("DISPLAY").env_remove("WAYLAND_DISPLAY");
-        c.stdin(Stdio::null()).kill_on_drop(true);
-        c
-    }
-
-    /// Slices `model` and returns the G-code text; the printable file is `dir/out.gcode.3mf`.
-    pub async fn slice(&self, dir: &Path, model: &Path, s: &Settings) -> Result<String, String> {
-        let p = self.profiles()?;
-        // Only presets offered for this printer may be used.
-        if !Profiles::compatible(&p.process, PRINTER).contains(&s.process)
-            || !Profiles::compatible(&p.filament, PRINTER).contains(&s.filament)
+    /// Slices the first plate of `model`; the printable file is `dir/out.gcode.3mf`.
+    pub async fn slice(&self, dir: &Path, model: &Path, s: &Settings) -> Result<Sliced, String> {
+        let p = &self.profiles;
+        // Only offered presets may be used, so request text never becomes a file path.
+        if !compatible(&p.process, PRINTER).contains(&s.process)
+            || !compatible(&p.filament, PRINTER).contains(&s.filament)
+            || !PLATES.contains(&s.plate.as_str())
         {
-            return Err("That quality or filament preset isn't available for this printer".into());
+            return Err("That quality, filament or plate isn't available for this printer".into());
         }
-        let mut process = flatten(&p.process, &s.process)?;
-        process.insert("sparse_infill_density".into(), json!(format!("{}%", s.infill.min(100))));
-        process.insert("enable_support".into(), json!(if s.supports { "1" } else { "0" }));
-        for (file, preset) in [
-            ("machine.json", flatten(&p.machine, PRINTER)?),
-            ("process.json", process),
-            ("filament.json", flatten(&p.filament, &s.filament)?),
-        ] {
-            std::fs::write(dir.join(file), Value::Object(preset).to_string()).map_err(|e| e.to_string())?;
-        }
+        // At most 6 threads, so slicing doesn't take over the machine.
+        let mut c = Command::new("taskset");
+        c.args(["-c", "0-5"]).arg(&self.exe).arg("--datadir").arg(dir.join("cfg"));
+        c.arg("--load-settings").arg(format!(
+            "{};{}",
+            p.machine[PRINTER].path.display(),
+            p.process[&s.process].path.display()
+        ));
+        c.arg("--load-filaments").arg(&p.filament[&s.filament].path);
+        c.arg(format!("--sparse-infill-density={}%", s.infill));
+        c.arg(format!("--enable-support={}", s.supports as u8));
+        c.args(["--curr-bed-type", &s.plate, "--arrange", "1", "--ensure-on-bed", "--slice", "1"]);
+        c.args(["--export-3mf", "out.gcode.3mf", "--outputdir"]).arg(dir).arg(model);
+        c.current_dir(dir).env_remove("DISPLAY").env_remove("WAYLAND_DISPLAY");
+        c.stdin(Stdio::null()).kill_on_drop(true);
 
-        let out = tokio::time::timeout(TIMEOUT, self.command(dir, model).output())
+        let out = tokio::time::timeout(TIMEOUT, c.output())
             .await
             .map_err(|_| "Slicing took longer than 10 minutes and was stopped".to_string())?
             .map_err(|e| format!("Could not start the engine: {e}"))?;
-        let log = [out.stdout, out.stderr].concat();
-        let _ = std::fs::write(dir.join("engine.log"), &log);
-        if !out.status.success() {
-            let log = String::from_utf8_lossy(&log);
-            let tail: Vec<&str> = log.lines().rev().take(5).collect();
-            let tail: Vec<&str> = tail.into_iter().rev().collect();
-            return Err(format!("Engine failed ({}): {}", out.status, tail.join("\n")));
+        let _ = std::fs::write(dir.join("engine.log"), [out.stdout, out.stderr].concat());
+        let result: Value = std::fs::read(dir.join("result.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        if !out.status.success() || result["return_code"] != 0 {
+            let why = result["error_string"].as_str().unwrap_or("see engine.log in the job's data folder");
+            return Err(format!("Slicing failed: {why}"));
         }
-        read_gcode(&dir.join("out.gcode.3mf"))
+        let warnings = result["warnings"].as_array().into_iter().flatten();
+        Ok(Sliced {
+            gcode: read_gcode(&dir.join("out.gcode.3mf"))?,
+            warnings: warnings.filter_map(|w| w["text"].as_str().map(String::from)).collect(),
+        })
     }
 }
 
 fn read_gcode(path: &Path) -> Result<String, String> {
     let file = std::fs::File::open(path).map_err(|e| format!("Engine produced no output file: {e}"))?;
     let mut zip = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
-    let name = zip
-        .file_names()
-        .find(|n| n.ends_with(".gcode"))
-        .map(String::from)
-        .ok_or("The sliced file contains no G-code")?;
     let mut text = String::new();
-    zip.by_name(&name).map_err(|e| e.to_string())?.read_to_string(&mut text).map_err(|e| e.to_string())?;
+    zip.by_name("Metadata/plate_1.gcode")
+        .map_err(|_| "The sliced file contains no G-code".to_string())?
+        .read_to_string(&mut text)
+        .map_err(|e| e.to_string())?;
     Ok(text)
 }
