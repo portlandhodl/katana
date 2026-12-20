@@ -32,7 +32,9 @@ fn arc(from: (f32, f32), to: (f32, f32), (cx, cy): (f32, f32), clockwise: bool, 
     if from == to {
         sweep = if clockwise { -TAU } else { TAU };
     }
-    let n = (sweep.abs() / 0.2).ceil().max(1.0) as usize;
+    // Keep the drawn chord within 0.02 mm of the true arc, however large the radius.
+    let step = (2.0 * (1.0 - 0.02 / r.max(0.04)).acos()).min(0.2);
+    let n = (sweep.abs() / step).ceil().max(1.0) as usize;
     let mut last = from;
     for i in 1..=n {
         let a = a0 + sweep * i as f32 / n as f32;
