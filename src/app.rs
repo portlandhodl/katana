@@ -1,7 +1,9 @@
 use crate::{
+    camera,
     engine::{Engine, Settings, Sliced, PLATES, PRINTER},
     gcode::{self, Toolpath, KINDS},
     infill,
+    live::{self, Live, Progress},
     mesh::{Mesh, Transform},
     printer::{self, Cmd, Job, Link, Printer, Shared, Status, Tray},
     profiles::{compatible, infill_pattern},
@@ -19,12 +21,15 @@ use std::{
         mpsc::{channel, Receiver, Sender},
         Arc, Mutex,
     },
+    time::{Duration, Instant},
 };
 
 #[derive(Clone, Copy, PartialEq)]
 enum Stage {
     Prepare,
     Preview,
+    /// Only used by the buttons at the top: the live view belongs to the window, not a tab.
+    Live,
 }
 
 struct Model {
@@ -38,7 +43,7 @@ struct Model {
 struct Result_ {
     file: PathBuf,
     made_with: (Settings, Transform),
-    path: Toolpath,
+    path: Arc<Toolpath>,
     infill: String,
     warnings: Vec<String>,
 }
@@ -50,6 +55,9 @@ enum Msg {
     Found(Result<Printer, String>),
     /// Files to open: the first one in the tab with this number, or all in new tabs.
     Files(Option<u64>, Vec<PathBuf>),
+    Nothing,
+    /// The print sent before Katana was last closed.
+    Recalled(Box<Live>),
     /// Katana was started again with these files.
     Launched(Vec<PathBuf>),
 }
@@ -135,6 +143,13 @@ pub struct App {
     commands: Option<Sender<Cmd>>,
     dialog: Dialog,
     cache: PathBuf,
+    /// The live view is open.
+    watching: bool,
+    live: Option<Live>,
+    live_camera: Camera,
+    updated: Instant,
+    video: Option<camera::Camera>,
+    picture: Option<TextureHandle>,
     #[cfg(debug_assertions)]
     shot: Shot,
 }
@@ -172,6 +187,12 @@ impl App {
             commands: None,
             dialog: Dialog::None,
             cache: cache.join("katana").join(std::process::id().to_string()),
+            watching: false,
+            live: None,
+            live_camera: Camera::default(),
+            updated: Instant::now(),
+            video: None,
+            picture: None,
             #[cfg(debug_assertions)]
             shot: Shot::default(),
         };
@@ -179,6 +200,8 @@ impl App {
             let dir = std::env::var_os("ENGINE_DIR").map_or(Path::new(env!("CARGO_MANIFEST_DIR")).join("engine"), PathBuf::from);
             Msg::Engine(Engine::open(&dir))
         });
+        let kept = cache.join("katana");
+        app.work(move || live::recall(&kept).map_or(Msg::Nothing, |l| Msg::Recalled(l.into())));
         app.open(None, open);
         if let Some(l) = listener {
             let (tx, ctx) = (app.tx.clone(), app.ctx.clone());
@@ -283,8 +306,22 @@ impl App {
         self.reveal = true;
         self.filter.clear();
         self.place();
-        if let Some(s) = &self.docs[self.active].sliced {
-            self.renderer.lock().unwrap().set_paths(s.path.segs.clone());
+        self.watch(false);
+    }
+
+    /// Opens or closes the live view. The camera runs only while it's open.
+    fn watch(&mut self, on: bool) {
+        self.watching = on;
+        let path = if on { self.live.as_ref().map(|l| &l.path) } else { self.docs[self.active].sliced.as_ref().map(|s| &s.path) };
+        if let Some(p) = path {
+            self.renderer.lock().unwrap().set_paths(p.segs.clone());
+        }
+        (self.video, self.picture) = (None, None);
+    }
+    fn start_video(&mut self) {
+        if let (Some(p), Some(code)) = (self.printer.clone(), printer::access_code()) {
+            let ctx = self.ctx.clone();
+            self.video = Some(camera::Camera::start(p, code, move || ctx.request_repaint()));
         }
     }
 
@@ -343,7 +380,7 @@ impl App {
                     100 => "Solid".into(),
                     n => format!("{} {n}%", infill::find(used).map_or(used, |p| p.name)),
                 };
-                Ok(Result_ { infill, file: dir.join("out.gcode.3mf"), made_with: (settings, transform), path, warnings })
+                Ok(Result_ { infill, file: dir.join("out.gcode.3mf"), made_with: (settings, transform), path: path.into(), warnings })
             };
             Msg::Sliced(id, run())
         });
@@ -364,6 +401,10 @@ impl App {
                     self.engine = Some(Ok(Arc::new(e)));
                 }
                 Msg::Engine(Err(e)) => self.engine = Some(Err(e)),
+                Msg::Nothing => {}
+                Msg::Recalled(l) => {
+                    self.live.get_or_insert(*l);
+                }
                 Msg::Files(into, files) => self.open(into, files),
                 Msg::Launched(files) => {
                     self.open(None, files);
@@ -403,7 +444,7 @@ impl App {
                     d.slicing = false;
                     match r {
                         Ok(s) => {
-                            if i == self.active {
+                            if i == self.active && !self.watching {
                                 self.renderer.lock().unwrap().set_paths(s.path.segs.clone());
                             }
                             d.layer = s.path.layers.len() - 1;
@@ -465,7 +506,15 @@ impl App {
             ui.label(bold("KATANA", 17.0).extra_letter_spacing(3.0).color(Color32::WHITE));
             ui.add_space(22.0);
             let ready = self.docs[self.active].sliced.is_some();
-            tabs(ui, &mut self.docs[self.active].stage, &[(Stage::Prepare, "Prepare", true), (Stage::Preview, "Preview", ready)]);
+            let was = if self.watching { Stage::Live } else { self.docs[self.active].stage };
+            let mut now = was;
+            tabs(ui, &mut now, &[(Stage::Prepare, "Prepare", true), (Stage::Preview, "Preview", ready), (Stage::Live, "Live", self.printer.is_some())]);
+            if now != was {
+                if now != Stage::Live {
+                    self.docs[self.active].stage = now;
+                }
+                self.watch(now == Stage::Live);
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let (color, text) = match &shared.link {
                     Link::Off => (DIM, "Printer not connected".to_string()),
@@ -504,7 +553,7 @@ impl App {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 for (i, d) in self.docs.iter().enumerate() {
-                    let on = i == self.active;
+                    let on = i == self.active && !self.watching;
                     let color = if on { Color32::WHITE } else { DIM };
                     let name = ui.painter().layout_no_wrap(d.name.clone(), FontId::proportional(13.5), color);
                     let width = name.size().x.min(190.0);
@@ -566,6 +615,14 @@ impl App {
     }
 
     fn side(&mut self, ui: &mut Ui, shared: &Shared) {
+        if self.watching {
+            ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 10.0;
+                self.printer_card(ui, shared);
+                self.live_card(ui, shared);
+            });
+            return;
+        }
         let bottom = 58.0;
         let height = ui.available_height() - bottom;
         ScrollArea::vertical().max_height(height).auto_shrink(false).show(ui, |ui| {
@@ -575,7 +632,7 @@ impl App {
                     self.model_card(ui);
                     self.settings_card(ui);
                 }
-                Stage::Preview => self.result_card(ui),
+                _ => self.result_card(ui),
             }
             if !self.docs[self.active].error.is_empty() {
                 card(ui, "", |ui| ui.label(RichText::new(&self.docs[self.active].error).color(RED_HOT)));
@@ -811,7 +868,13 @@ impl App {
                         ui.add(ProgressBar::new(s.percent as f32 / 100.0).fill(RED).text(format!("{}%", s.percent)));
                         ui.label(dim(format!("{}h {:02}m left  ·  layer {} of {}", s.minutes_left / 60, s.minutes_left % 60, s.layer.0, s.layer.1)));
                     }
+                    if let Some(stage) = s.stage().filter(|_| s.busy()) {
+                        ui.label(RichText::new(stage).color(AMBER).size(13.0));
+                    }
                     ui.label(dim(format!("Nozzle {:.0} / {:.0} °C    Bed {:.0} / {:.0} °C", s.nozzle.0, s.nozzle.1, s.bed.0, s.bed.1)));
+                    if self.watching && s.chamber > 0.0 {
+                        ui.label(dim(format!("Chamber {:.0} °C", s.chamber)));
+                    }
                     if s.error != 0 {
                         ui.label(RichText::new(format!("Printer error {:04X}-{:04X}. See its screen.", s.error >> 16, s.error & 0xFFFF)).color(RED_HOT).size(13.0));
                     }
@@ -866,6 +929,101 @@ impl App {
         }
     }
 
+    fn live_card(&mut self, ui: &mut Ui, shared: &Shared) {
+        let Some(s) = shared.status.as_ref().filter(|s| s.busy()) else { return };
+        card(ui, "Nozzle position", |ui| {
+            let text = match &self.live {
+                Some(l) if l.job == s.job && l.exact => "Following the G-code line the printer reports.",
+                Some(l) if l.job == s.job => "Estimated from the layer and the planned speeds, so it can be a little ahead or behind within a layer.",
+                _ => "This print wasn't sent from this Katana, so its path isn't known. The layer and progress above are still right.",
+            };
+            ui.label(dim(text));
+        });
+    }
+
+    /// The print building up, and the camera.
+    fn live_view(&mut self, ui: &mut Ui, shared: &Shared) {
+        let all = ui.max_rect();
+        let wide = all.width() > all.height() * 1.7;
+        let (model, video) = if wide { all.split_left_right_at_fraction(0.5) } else { all.split_top_bottom_at_fraction(0.5) };
+
+        let mut camera = self.live_camera;
+        let r = ui.interact(model, Id::unique("live model"), Sense::click_and_drag());
+        backdrop(ui, model);
+        steer(ui, &r, &mut camera);
+        self.live_camera = camera;
+        let p = match (&self.live, &shared.status) {
+            (Some(l), Some(s)) => l.progress(s),
+            _ => Progress { done: 0, layer_start: 0, head: None },
+        };
+        let empty = p.done == 0 && p.head.is_none();
+        let scene = Scene { camera, aspect: model.width() / model.height(), model: false, model_color: [0.0; 3], paths: Some((p.done, p.layer_start)), head: p.head };
+        let renderer = self.renderer.clone();
+        ui.painter().add(PaintCallback {
+            rect: model,
+            callback: Arc::new(egui_glow::CallbackFn::new(move |_, p| renderer.lock().unwrap().draw(p.gl(), &scene))),
+        });
+        let painter = ui.painter().with_clip_rect(model);
+        if let Some(s) = shared.status.as_ref().filter(|s| s.busy()) {
+            let text = format!("Layer {} of {}  ·  {}%", s.layer.0, s.layer.1, s.percent);
+            painter.text(model.left_top() + vec2(16.0, 14.0), Align2::LEFT_TOP, text, FontId::new(15.0, FontFamily::Name("bold".into())), TEXT);
+        }
+        if empty {
+            let text = match &shared.status {
+                Some(s) if s.busy() && self.live.as_ref().is_none_or(|l| l.job != s.job) => "This print wasn't sent from this Katana,\nso there's no model to show",
+                Some(s) if s.busy() => "Getting ready…",
+                Some(_) => "Nothing is printing",
+                None => "Not connected to the printer",
+            };
+            let g = painter.layout(text.into(), FontId::proportional(15.0), TEXT, model.width() - 40.0);
+            let at = Align2::CENTER_CENTER.anchor_size(pos2(model.center().x, model.top() + 60.0), g.size());
+            painter.galley(at.min, g, TEXT);
+        }
+
+        ui.painter().rect_filled(video, 0.0, Color32::BLACK);
+        let connected = matches!(shared.link, Link::On);
+        if connected && self.video.is_none() {
+            self.start_video();
+        }
+        let mut error = None;
+        if let Some(v) = &self.video {
+            let mut f = v.feed.lock().unwrap();
+            if let Some(i) = f.frame.take() {
+                match &mut self.picture {
+                    Some(t) => t.set(i, TextureOptions::LINEAR),
+                    None => self.picture = Some(self.ctx.load_texture("camera", i, TextureOptions::LINEAR)),
+                }
+            }
+            error = f.error.clone();
+        }
+        if let Some(t) = self.picture.as_ref().filter(|_| error.is_none()) {
+            let size = t.resolution_vec2();
+            let size = size * (video.width() / size.x).min(video.height() / size.y);
+            let full = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+            ui.painter().image(t.id(), Rect::from_center_size(video.center(), size), full, Color32::WHITE);
+            return;
+        }
+        let area = Rect::from_center_size(video.center(), vec2((video.width() - 40.0).min(380.0), 130.0));
+        let mut again = false;
+        ui.scope_builder(UiBuilder::new().max_rect(area), |ui| {
+            ui.vertical_centered(|ui| match (&error, connected) {
+                (Some(e), _) => {
+                    ui.label(bold("No camera picture", 16.0));
+                    ui.label(dim(e));
+                    again = ui.button("Try again").clicked();
+                }
+                (None, true) => {
+                    ui.add(Spinner::new());
+                    ui.label(dim("Starting the camera…"));
+                }
+                (None, false) => drop(ui.label(dim("The camera starts once the printer is connected."))),
+            });
+        });
+        if again {
+            self.start_video();
+        }
+    }
+
     /// Marks the width and depth of the bed along the two edges nearest the camera.
     fn plate_size(&self, painter: &Painter, rect: Rect) {
         let [right, back] = self.docs[self.active].camera.far_side();
@@ -899,31 +1057,8 @@ impl App {
 
     fn viewport(&mut self, ui: &mut Ui) {
         let (rect, r) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
-        let mut bg = egui::Mesh::default();
-        for (p, c) in [
-            (rect.left_top(), Color32::from_rgb(40, 46, 58)),
-            (rect.right_top(), Color32::from_rgb(40, 46, 58)),
-            (rect.right_bottom(), INK),
-            (rect.left_bottom(), INK),
-        ] {
-            bg.colored_vertex(p, c);
-        }
-        bg.add_triangle(0, 1, 2);
-        bg.add_triangle(0, 2, 3);
-        ui.painter().add(bg);
-
-        let (d, shift) = (r.drag_delta(), ui.input(|i| i.modifiers.shift));
-        if r.dragged_by(PointerButton::Primary) && !shift {
-            self.docs[self.active].camera.orbit(d.x, d.y);
-        } else if r.dragged() {
-            self.docs[self.active].camera.pan(d.x, d.y, rect.height());
-        }
-        if r.contains_pointer() {
-            self.docs[self.active].camera.zoom(ui.input(|i| i.smooth_scroll_delta().y));
-        }
-        if r.double_clicked() {
-            self.docs[self.active].camera = Camera { dist: self.docs[self.active].camera.dist, ..Default::default() };
-        }
+        backdrop(ui, rect);
+        steer(ui, &r, &mut self.docs[self.active].camera);
 
         let preview = self.docs[self.active].stage == Stage::Preview;
         let paths = self.docs[self.active].sliced.as_ref().filter(|_| preview).map(|s| {
@@ -936,6 +1071,7 @@ impl App {
             model: self.docs[self.active].model.is_some() && paths.is_none(),
             model_color: if self.fits() { [0.93, 0.42, 0.32] } else { [0.62, 0.12, 0.12] },
             paths,
+            head: None,
         };
         let renderer = self.renderer.clone();
         ui.painter().add(PaintCallback {
@@ -1080,7 +1216,14 @@ impl App {
                     }
                 });
                 if let Some(j) = job {
+                    let (job, path, file) = (printer::job_name(&j.name), s.path.clone(), j.file.clone());
+                    let kept = self.cache.parent().unwrap_or(&self.cache).to_path_buf();
+                    let name = job.clone();
+                    std::thread::spawn(move || live::remember(&kept, &name, &file));
+                    self.live_camera = self.docs[self.active].camera;
+                    self.live = Some(Live::new(job, path));
                     self.send(Cmd::Print(j));
+                    self.watch(true);
                     close = true;
                 }
             }
@@ -1095,6 +1238,37 @@ impl App {
 fn found(name: &str, search: &str) -> bool {
     let name = name.to_lowercase();
     search.to_lowercase().replace("plus", "+").split_whitespace().all(|w| name.contains(w))
+}
+
+fn backdrop(ui: &Ui, rect: Rect) {
+        let mut bg = egui::Mesh::default();
+        for (p, c) in [
+            (rect.left_top(), Color32::from_rgb(40, 46, 58)),
+            (rect.right_top(), Color32::from_rgb(40, 46, 58)),
+            (rect.right_bottom(), INK),
+            (rect.left_bottom(), INK),
+        ] {
+            bg.colored_vertex(p, c);
+        }
+        bg.add_triangle(0, 1, 2);
+        bg.add_triangle(0, 2, 3);
+        ui.painter().add(bg);
+}
+
+/// Lets the pointer move the camera.
+fn steer(ui: &Ui, r: &Response, camera: &mut Camera) {
+    let (d, shift) = (r.drag_delta(), ui.input(|i| i.modifiers.shift));
+    if r.dragged_by(PointerButton::Primary) && !shift {
+        camera.orbit(d.x, d.y);
+    } else if r.dragged() {
+        camera.pan(d.x, d.y, r.rect.height());
+    }
+    if r.contains_pointer() {
+        camera.zoom(ui.input(|i| i.smooth_scroll_delta().y));
+    }
+    if r.double_clicked() {
+        *camera = Camera { dist: camera.dist, ..Default::default() };
+    }
 }
 
 fn state_name(s: &Status) -> &'static str {
@@ -1132,13 +1306,22 @@ impl eframe::App for App {
         }
         self.shortcuts(ui);
         let shared = self.shared.lock().unwrap().clone();
+        let dt = std::mem::replace(&mut self.updated, Instant::now()).elapsed().as_secs_f32();
+        if let Some(s) = &shared.status {
+            if let Some(l) = &mut self.live {
+                l.update(s, dt);
+            }
+            if self.watching && s.state == "RUNNING" {
+                self.ctx.request_repaint_after(Duration::from_millis(50));
+            }
+        }
         let bar = Frame::new().fill(PANEL).inner_margin(Margin::symmetric(18, 0));
         Panel::top("bar").exact_size(56.0).frame(bar).show(ui, |ui| self.top_bar(ui, &shared));
         let strip = Frame::new().fill(INK).inner_margin(Margin { left: 10, right: 10, top: 6, bottom: 0 });
         Panel::top("tabs").exact_size(42.0).frame(strip).show(ui, |ui| self.tab_strip(ui));
         let side = Frame::new().fill(PANEL).inner_margin(14);
         Panel::right("side").exact_size(350.0).resizable(false).frame(side).show(ui, |ui| self.side(ui, &shared));
-        CentralPanel::default().frame(Frame::new()).show(ui, |ui| self.viewport(ui));
+        CentralPanel::default().frame(Frame::new()).show(ui, |ui| if self.watching { self.live_view(ui, &shared) } else { self.viewport(ui) });
         self.dialogs(&shared);
         #[cfg(debug_assertions)]
         self.take_shot();
@@ -1220,6 +1403,26 @@ impl App {
                 6 => {}
                 7 => self.activate(self.docs.len() - 1),
                 8 => Popup::close_all(&self.ctx),
+                9 => {
+                    Popup::close_all(&self.ctx);
+                    let path = self.docs[0].sliced.as_ref().unwrap().path.clone();
+                    let layer = (path.layers.len() * 2 / 3) as u64;
+                    let mut live = Live::new("shot".into(), path);
+                    let mut shared = self.shared.lock().unwrap();
+                    let s = shared.status.as_mut().unwrap();
+                    (s.state, s.job, s.percent, s.minutes_left) = ("RUNNING".into(), "shot".into(), 64, 71);
+                    (s.layer, s.nozzle, s.bed, s.chamber) = ((layer, live.path.layers.len() as u64), (220.0, 220.0), (55.0, 55.0), 34.0);
+                    live.update(s, 0.0);
+                    live.update(s, 9.0);
+                    drop(shared);
+                    self.live_camera = Camera { dist: 430.0, ..Default::default() };
+                    (self.live, self.printer) = (Some(live), None);
+                    self.watch(true);
+                    self.picture = std::env::var_os("KATANA_PICTURE").map(|f| {
+                        let b = std::fs::read(f).unwrap();
+                        self.ctx.load_texture("camera", ColorImage::from_rgb([960, 540], &b), TextureOptions::LINEAR)
+                    });
+                }
                 _ => self.ctx.send_viewport_cmd(ViewportCommand::Close),
             }
         }

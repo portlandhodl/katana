@@ -141,7 +141,7 @@ fn run(mut c: Command, log: &Path) -> Result<bool, String> {
     }
 }
 
-fn read_gcode(path: &Path) -> Result<String, String> {
+pub fn read_gcode(path: &Path) -> Result<String, String> {
     let file = std::fs::File::open(path).map_err(|e| format!("Engine produced no output file: {e}"))?;
     let mut zip = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
     let mut text = String::new();

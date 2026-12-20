@@ -52,6 +52,12 @@ pub struct Toolpath {
     pub segs: Vec<Seg>,
     /// For each layer: its height above the bed, and where it ends in `segs`.
     pub layers: Vec<(f32, usize)>,
+    /// For each line drawn: when it starts and ends, in seconds at the planned speeds.
+    pub clock: Vec<[f32; 2]>,
+    /// For each line drawn: its line number in the G-code.
+    pub lines: Vec<u32>,
+    /// The slicer's own estimate for the model, in seconds.
+    pub print_secs: f32,
     pub time: String,
     pub weight_g: String,
     pub filament_type: String,
@@ -79,6 +85,11 @@ fn arc(from: [f32; 2], to: [f32; 2], [cx, cy]: [f32; 2], clockwise: bool, mut li
     }
 }
 
+fn seconds(time: &str) -> f32 {
+    let unit = |u| match u { "d" => 86400.0, "h" => 3600.0, "m" => 60.0, _ => 1.0 };
+    time.split_whitespace().filter_map(|w| Some(w.get(..w.len() - 1)?.parse::<f32>().ok()? * unit(&w[w.len() - 1..]))).sum()
+}
+
 /// Assumes relative extrusion (M83), which the X1C presets use. Moves before the first
 /// layer marker and after the last layer are the printer's own purge and shutdown.
 pub fn parse(text: &str) -> Toolpath {
@@ -86,7 +97,9 @@ pub fn parse(text: &str) -> Toolpath {
     let mut p = [0f32; 2];
     let (mut z, mut height, mut width, mut k) = (0f32, 0.2f32, 0.42f32, 7f32);
     let mut printing = false;
-    for line in text.lines() {
+    // f64: small steps are lost in f32 late in a long print.
+    let (mut now, mut speed) = (0f64, 50f32);
+    for (number, line) in text.lines().enumerate() {
         if let Some(c) = line.strip_prefix("; ") {
             if c == "CHANGE_LAYER" {
                 printing = true;
@@ -104,7 +117,10 @@ pub fn parse(text: &str) -> Toolpath {
                     "LAYER_HEIGHT" => height = v.parse().unwrap_or(height),
                     "LINE_WIDTH" => width = v.parse().unwrap_or(width),
                     "FEATURE" => k = kind(v),
-                    "model printing time" => t.time = c.rsplit(": ").next().unwrap_or("").into(),
+                    "model printing time" => {
+                        t.time = c.rsplit(": ").next().unwrap_or("").into();
+                        t.print_secs = seconds(v.split(';').next().unwrap_or(""));
+                    }
                     _ => {}
                 }
             } else if let Some(v) = c.strip_prefix("filament used [g] = ") {
@@ -126,6 +142,7 @@ pub fn parse(text: &str) -> Toolpath {
                 "X" => n[0] = v,
                 "Y" => n[1] = v,
                 "E" => e = v,
+                "F" => speed = (v / 60.0).max(0.1),
                 "I" => ij[0] = v,
                 "J" => ij[1] = v,
                 _ => {}
@@ -133,7 +150,14 @@ pub fn parse(text: &str) -> Toolpath {
         }
         if printing && e > 0.0 {
             let segs = &mut t.segs;
-            let mut add = |a, b| segs.push(Seg { a, b, z, height, width, kind: k });
+            let (clock, lines) = (&mut t.clock, &mut t.lines);
+            let mut add = |a: [f32; 2], b: [f32; 2]| {
+                let from = now;
+                now += ((b[0] - a[0]).hypot(b[1] - a[1]) / speed) as f64;
+                clock.push([from as f32, now as f32]);
+                lines.push(number as u32 + 1);
+                segs.push(Seg { a, b, z, height, width, kind: k });
+            };
             if cmd == "G2" || cmd == "G3" {
                 arc(p, n, [p[0] + ij[0], p[1] + ij[1]], cmd == "G2", add);
             } else if n != p {
@@ -142,6 +166,8 @@ pub fn parse(text: &str) -> Toolpath {
             if let Some(l) = t.layers.last_mut() {
                 l.1 = t.segs.len();
             }
+        } else if printing {
+            now += ((n[0] - p[0]).hypot(n[1] - p[1]) / speed) as f64;
         }
         p = n;
     }
@@ -157,6 +183,7 @@ mod tests {
         let t = parse("; model printing time: 1m; total estimated time: 7m 3s\n; filament_type = PLA\nG1 X5 E9\n; CHANGE_LAYER\n; Z_HEIGHT: 0.2\n; LAYER_HEIGHT: 0.2\n; FEATURE: Outer wall\n; LINE_WIDTH: 0.5\nG1 X10 Y0 E1\nG1 X20 Y0\nG1 X20 Y10 E.5\nG1 E-0.8\n; CHANGE_LAYER\n; Z_HEIGHT: 0.4\n; FEATURE: Sparse infill\nG1 X0 Y0 E1\n; filament end gcode \nG1 X9 E1\n; filament used [g] = 1.25\n");
         assert_eq!((&*t.time, &*t.weight_g, &*t.filament_type), ("7m 3s", "1.25", "PLA"));
         assert_eq!(t.layers, vec![(0.2, 2), (0.4, 3)]);
+        assert_eq!((t.print_secs, t.clock.len(), &*t.lines), (60.0, 3, &[9, 11, 16][..]));
         assert_eq!((t.segs[0].width, t.segs[0].kind, t.segs[2].kind), (0.5, 0.0, 2.0));
     }
 

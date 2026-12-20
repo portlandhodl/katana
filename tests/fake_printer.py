@@ -68,8 +68,33 @@ def mqtt(c):
                 push({'command': cmd, 'result': 'success'}); push({'command': 'push_status', 'gcode_state': 'PREPARE', 'subtask_name': p['subtask_name']})
             elif cmd == 'stop': push({'gcode_state': 'FAILED'})
 
+def camera(c):
+    import base64, hashlib
+    c = ctx.wrap_socket(c, server_side=True); f = c.makefile('rb'); md = lambda s: hashlib.md5(s.encode()).hexdigest()
+    h264 = subprocess.run(['ffmpeg', '-loglevel', 'error', '-f', 'lavfi', '-i', 'color=red:s=1280x720:d=2', '-c:v', 'libx264', '-g', '10', '-bsf:v', 'h264_mp4toannexb', '-f', 'h264', '-'], capture_output=True, check=True).stdout
+    units = [u.rstrip(b'\0') for u in re.split(b'\0\0\1', h264) if u]
+    while l := f.readline():
+        method, url, _ = l.decode().split(); h = {}
+        while (l := f.readline()) not in (b'\r\n', b''): k, _, v = l.decode().partition(':'); h[k] = v.strip()
+        say = lambda code, extra='', body='': c.sendall(f'RTSP/1.0 {code}\r\nCSeq: {h["CSeq"]}\r\n{extra}Content-Length: {len(body)}\r\n\r\n{body}'.encode())
+        want = md(md('bblp:cam:secret')+':abc:'+md(f'{method}:{url}'))
+        if f'response="{want}"' not in h.get('Authorization', ''): say('401 Unauthorized', 'WWW-Authenticate: Basic realm="cam"\r\nWWW-Authenticate: Digest realm="cam", nonce="abc"\r\n'); continue
+        if method == 'DESCRIBE': say('200 OK', 'Content-Base: '+url+'/\r\n', 'v=0\r\nm=video 0 RTP/AVP 96\r\na=rtpmap:96 H264/90000\r\na=control:track1\r\n')
+        elif method == 'SETUP': assert url.endswith('/live/1/track1'); say('200 OK', 'Session: 7;timeout=60\r\nTransport: RTP/AVP/TCP;interleaved=0-1\r\n')
+        elif method == 'PLAY':
+            assert h['Session'] == '7'; say('200 OK'); n = 0
+            def rtp(b):
+                nonlocal n; n += 1; p = struct.pack('>BBHII', 128, 96, n & 65535, n, 1)+b; c.sendall(b'$\0'+struct.pack('>H', len(p))+p)
+            for u in units*20:                       # whole if small, else in parts
+                if len(u) < 100: rtp(u); continue
+                parts = [u[1:][i:i+90] for i in range(0, len(u)-1, 90)]
+                for i, b in enumerate(parts): rtp(bytes([u[0] & 224 | 28, (128 if i == 0 else 0) | (64 if i == len(parts)-1 else 0) | u[0] & 31])+b)
+def shut():                                          # a port nobody answers
+    s = socket.socket(); s.bind(('127.0.0.1', 0)); return s
+
 def serve(s, h):
     while True: threading.Thread(target=h, args=(s.accept()[0],), daemon=True).start()
-m, f = listen(), listen()
+m, f, r = listen(), listen(), listen() if MODE == 'camera' else shut()
+if MODE == 'camera': threading.Thread(target=serve, args=(r, camera), daemon=True).start()
 threading.Thread(target=serve, args=(f, ftp), daemon=True).start()
-print(m.getsockname()[1], f.getsockname()[1], flush=True); serve(m, mqtt)
+print(m.getsockname()[1], f.getsockname()[1], r.getsockname()[1], flush=True); serve(m, mqtt)

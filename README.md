@@ -17,6 +17,8 @@ network, with no cloud account.
   its real toolpath.
 - **Tabs.** Each STL or 3MF file keeps its own settings, view and slice, in one window.
 - **AMS support.** See what's loaded and choose the AMS slot to print from.
+- **Live view.** Watch the printer's camera beside a 3D model of the print building up, with the
+  nozzle's estimated position.
 - **Printer status.** Nozzle and bed temperature, layer, progress and time left, with pause,
   resume and stop.
 - **OrcaSlicer's own presets** for X1 Carbon quality levels and filaments, such as PLA, PLA+,
@@ -30,7 +32,7 @@ network, with no cloud account.
 ## Status
 
 Katana is young. Slicing works and is tested, and connecting to a real X1 Carbon works.
-**Sending a print has only been confirmed against a stand-in printer so far.** If your printer
+**Sending a print and the live view have only been confirmed against a stand-in printer so far.** If your printer
 refuses an upload, use **Save sliced file…** and send it from Bambu Studio or OrcaSlicer.
 
 ## Install on Linux
@@ -59,6 +61,18 @@ only accepts prints from other apps with LAN Only Mode and Developer Mode turned
 - Print is offered only if the printer is idle and has a 0.4 mm nozzle. Choosing a slot the
   printer lists as another kind of filament needs an extra confirmation. Katana can't tell
   which build plate is fitted, so it asks.
+
+## Live view and camera
+
+Open **Live** to follow a print. The camera needs two things:
+
+- **LAN Mode Liveview** turned on, on the printer's screen.
+- `ffmpeg` installed (`sudo apt install ffmpeg` on Ubuntu and Debian).
+
+The printer doesn't report where its nozzle is. Katana estimates it from the current layer and
+the planned speed of each move, and corrects itself at every layer. If the printer reports its
+G-code line, Katana follows that instead. The 3D model is shown only for prints sent from this
+copy of Katana.
 
 ## Keyboard shortcuts
 

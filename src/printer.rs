@@ -32,6 +32,8 @@ pub struct Printer {
     mqtt: u16,
     #[serde(skip, default = "ftps_port")]
     ftps: u16,
+    #[serde(skip, default = "rtsp_port")]
+    rtsp: u16,
     #[serde(skip, default = "bambu_ca")]
     ca: Vec<u8>,
 }
@@ -40,6 +42,9 @@ fn mqtt_port() -> u16 {
 }
 fn ftps_port() -> u16 {
     990
+}
+fn rtsp_port() -> u16 {
+    322
 }
 fn bambu_ca() -> Vec<u8> {
     BAMBU_CA.to_vec()
@@ -77,10 +82,18 @@ impl Printer {
 
     /// Finds out which printer is at `host`. Sends no access code.
     pub fn identify(host: &str) -> Result<Self, String> {
-        let mut p = Self { host: host.trim().into(), serial: String::new(), mqtt: mqtt_port(), ftps: ftps_port(), ca: bambu_ca() };
+        let mut p = Self { host: host.trim().into(), serial: String::new(), mqtt: mqtt_port(), ftps: ftps_port(), rtsp: rtsp_port(), ca: bambu_ca() };
         let tls = p.tls(p.mqtt, None)?;
         p.serial = common_name(&tls)?;
         Ok(p)
+    }
+
+    /// A verified connection for the camera.
+    pub fn video(&self) -> Result<SslStream<TcpStream>, String> {
+        self.tls(self.rtsp, None)
+    }
+    pub fn video_url(&self) -> String {
+        format!("rtsps://{}:{}/streaming/live/1", self.host, self.rtsp)
     }
 
     fn tcp(&self, port: u16) -> Result<TcpStream, String> {
@@ -259,7 +272,12 @@ pub struct Status {
     /// Current and target.
     pub nozzle: (f64, f64),
     pub bed: (f64, f64),
+    pub chamber: f64,
     pub nozzle_size: String,
+    /// What it's doing besides printing, as a number; see `stage`.
+    pub stage: i64,
+    /// G-code line, if the printer reports it.
+    pub line: u64,
     pub error: u64,
     pub trays: Vec<Tray>,
     pub card: Card,
@@ -270,6 +288,31 @@ impl Status {
     }
     pub fn busy(&self) -> bool {
         matches!(self.state.as_str(), "PREPARE" | "RUNNING" | "PAUSE" | "SLICING")
+    }
+
+    /// What it's doing, if that isn't plain printing.
+    pub fn stage(&self) -> Option<&'static str> {
+        Some(match self.stage {
+            1 => "Levelling the bed",
+            2 => "Heating the bed",
+            3 => "Checking vibration",
+            4 => "Changing filament",
+            7 => "Heating the nozzle",
+            8 | 19 => "Calibrating flow",
+            9 => "Scanning the bed",
+            10 => "Inspecting the first layer",
+            11 => "Identifying the build plate",
+            12 | 18 => "Calibrating the lidar",
+            13 => "Homing",
+            14 => "Cleaning the nozzle",
+            15 => "Checking the nozzle temperature",
+            22 => "Unloading filament",
+            24 => "Loading filament",
+            25 => "Calibrating motor noise",
+            29 => "Cooling the chamber",
+            5 | 6 | 16 | 17 | 20 | 21 | 23 | 26..=28 | 30 | 32..=35 => "Paused",
+            _ => return None,
+        })
     }
 
     fn read(p: &Map<String, Value>) -> Self {
@@ -299,6 +342,9 @@ impl Status {
             layer: (num("layer_num") as u64, num("total_layer_num") as u64),
             nozzle: (num("nozzle_temper"), num("nozzle_target_temper")),
             bed: (num("bed_temper"), num("bed_target_temper")),
+            chamber: num("chamber_temper"),
+            stage: v("stg_cur").as_i64().unwrap_or(-1),
+            line: num("mc_print_line_number") as u64,
             nozzle_size: v("nozzle_diameter").as_str().map(String::from).unwrap_or_else(|| {
                 v("nozzle_diameter").as_f64().map(|n| n.to_string()).unwrap_or_default()
             }),
@@ -349,6 +395,11 @@ pub struct Shared {
     pub upload: Option<f32>,
     /// Result of the last command: Ok for good news.
     pub note: Option<Result<String, String>>,
+}
+
+/// The name the printer will show for a print.
+pub fn job_name(name: &str) -> String {
+    remote_name(name).trim_end_matches(".gcode.3mf").into()
 }
 
 /// Files we upload carry a prefix, so they can't overwrite anyone else's.
@@ -644,12 +695,12 @@ pub fn start(p: Printer, code: String, shared: Arc<Mutex<Shared>>, wake: impl Fn
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use std::{io::BufRead, process::{Child, Command, Stdio}};
 
     /// tests/fake_printer.py, which speaks just enough FTPS and MQTT.
-    struct Fake(Child, Printer, PathBuf);
+    pub struct Fake(Child, pub Printer, PathBuf);
     impl Drop for Fake {
         fn drop(&mut self) {
             let _ = self.0.kill();
@@ -657,15 +708,17 @@ mod tests {
             let _ = fs::remove_dir_all(&self.2);
         }
     }
-    fn fake(mode: &str) -> Fake {
-        let dir = std::env::temp_dir().join(format!("katana-fake-{}-{mode}", std::process::id()));
+    pub fn fake(mode: &str) -> Fake {
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("katana-fake-{}-{n}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake_printer.py");
         let mut c = Command::new("python3").arg(script).arg(&dir).arg(mode).stdout(Stdio::piped()).spawn().unwrap();
         let mut line = String::new();
         std::io::BufReader::new(c.stdout.take().unwrap()).read_line(&mut line).unwrap();
         let ports: Vec<u16> = line.split_whitespace().map(|p| p.parse().unwrap()).collect();
-        let p = Printer { host: "127.0.0.1".into(), serial: "TEST123".into(), mqtt: ports[0], ftps: ports[1], ca: fs::read(dir.join("ca.pem")).unwrap() };
+        let p = Printer { host: "127.0.0.1".into(), serial: "TEST123".into(), mqtt: ports[0], ftps: ports[1], rtsp: ports[2], ca: fs::read(dir.join("ca.pem")).unwrap() };
         Fake(c, p, dir)
     }
     fn wait(s: &Arc<Mutex<Shared>>, what: &str, ok: impl Fn(&Shared) -> bool) -> Shared {

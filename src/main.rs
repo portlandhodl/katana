@@ -1,7 +1,9 @@
 mod app;
+mod camera;
 mod engine;
 mod gcode;
 mod infill;
+mod live;
 mod mesh;
 mod printer;
 mod profiles;

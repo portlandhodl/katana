@@ -136,6 +136,8 @@ pub struct Renderer {
     plate: Buf,
     grid: Buf,
     segs: Buf,
+    /// A nozzle with its tip at the origin.
+    head: Buf,
     box_vbo: glow::Buffer,
     new_model: Option<Vec<f32>>,
     new_segs: Option<Vec<Seg>>,
@@ -149,6 +151,8 @@ pub struct Scene {
     pub model_color: [f32; 3],
     /// Segments to draw, and the first one of the top layer shown.
     pub paths: Option<(usize, usize)>,
+    /// Where the nozzle's tip is.
+    pub head: Option<V3>,
 }
 
 fn bytes<T: Copy>(v: &[T]) -> &[u8] {
@@ -186,6 +190,25 @@ fn plate() -> (Vec<f32>, Vec<f32>) {
     line([BED, BED], [0.0, BED], edge);
     line([0.0, BED], [0.0, 0.0], edge);
     (quads, lines)
+}
+
+fn nozzle() -> Vec<f32> {
+    // Radius and height, from the tip up: the cone, the hexagon and the heater block.
+    let rings = [(0.5, 0.0), (3.2, 4.0), (5.0, 4.0), (5.0, 8.0), (9.0, 8.0), (9.0, 20.0), (0.0, 20.0)];
+    let mut v = vec![];
+    const N: usize = 32;
+    for w in rings.windows(2) {
+        let ((r0, z0), (r1, z1)) = (w[0], w[1]);
+        let n = norm([z1 - z0, 0.0, r0 - r1]);
+        for i in 0..N {
+            let at = |k: usize| (k as f32 / N as f32 * std::f32::consts::TAU).sin_cos();
+            for (k, r, z) in [(i, r0, z0), (i + 1, r0, z0), (i + 1, r1, z1), (i, r0, z0), (i + 1, r1, z1), (i, r1, z1)] {
+                let (s, c) = at(k);
+                v.extend([r * c, r * s, z, n[0] * c, n[0] * s, n[2]]);
+            }
+        }
+    }
+    v
 }
 
 impl Renderer {
@@ -254,6 +277,7 @@ impl Renderer {
                 plate: buf(&[3, 4], &quads)?,
                 grid: buf(&[3, 4], &lines)?,
                 segs,
+                head: buf(&[3, 3], &nozzle())?,
                 box_vbo,
                 new_model: None,
                 new_segs: None,
@@ -326,6 +350,19 @@ impl Renderer {
                 gl.bind_vertex_array(Some(self.segs.vao));
                 gl.draw_arrays_instanced(glow::TRIANGLES, 0, 30, (count as i32).min(self.segs.count));
             }
+            if let Some(h) = s.head {
+                // Moved by shifting the camera's matrix.
+                let mut moved = m;
+                for r in 0..4 {
+                    moved[12 + r] += m[r] * h[0] + m[4 + r] * h[1] + m[8 + r] * h[2];
+                }
+                gl.use_program(Some(self.solid));
+                gl.uniform_matrix_4_f32_slice(at(self.solid, "m").as_ref(), false, &moved);
+                gl.uniform_3_f32_slice(at(self.solid, "col").as_ref(), &[0.86, 0.72, 0.42]);
+                gl.uniform_3_f32_slice(at(self.solid, "eye").as_ref(), &sub(s.camera.eye(), h));
+                gl.bind_vertex_array(Some(self.head.vao));
+                gl.draw_arrays(glow::TRIANGLES, 0, self.head.count);
+            }
             gl.bind_vertex_array(None);
             gl.disable(glow::DEPTH_TEST);
             gl.enable(glow::BLEND);
@@ -338,7 +375,7 @@ impl Renderer {
             for p in [self.solid, self.flat, self.path] {
                 gl.delete_program(p);
             }
-            for b in [&self.model, &self.plate, &self.grid, &self.segs] {
+            for b in [&self.model, &self.plate, &self.grid, &self.segs, &self.head] {
                 gl.delete_vertex_array(b.vao);
                 gl.delete_buffer(b.vbo);
             }
